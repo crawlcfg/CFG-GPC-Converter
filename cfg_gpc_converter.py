@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 from tkinter import font as tkfont
 
-VERSION = "1.0"
+VERSION = "1.1"
 AUTHOR = "@priceofalife"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".cfg_gpc_converter.json")
 
@@ -47,7 +47,7 @@ DEFAULT_BINDS = {
     "PS5_TRIANGLE": "weapnext", "PS5_L1": "+smoke", "PS5_R1": "+frag",
     "PS5_L3": "+breath_sprint", "PS5_R3": "+melee", "PS5_L2": "+speed_throw",
     "PS5_R2": "+attack", "PS5_UP": "+actionslot 1", "PS5_DOWN": "+actionslot 2",
-    "PS5_LEFT": "vstr 1", "PS5_RIGHT": "+actionslot 4", "PS5_OPTIONS": "togglemenu",
+    "PS5_LEFT": "+actionslot 3", "PS5_RIGHT": "+actionslot 4", "PS5_OPTIONS": "togglemenu",
     "PS5_SHARE": "togglescores",
 }
 
@@ -57,6 +57,8 @@ KNOWN_CMDS = {
     "toggleads_throw", "scores", "moveleft", "moveright", "forward", "back", "leanright",
     "leanleft", "activate", "reload", "talk", "togglecrouch", "toggleprone", "wait",
     "toggleconsole", "say", "say_team", "weapprev", "lastweap", "prone", "crouch",
+    "left", "right", "lookup", "lookdown", "gocrouch", "goprone", "nac", "vel", "inter", "bolt",
+    "broll", "m21", "uav", "adeliaglide", "ubfreeze", "infsprint", "gflip",
 }
 
 SKIP_FIRST = {
@@ -89,14 +91,14 @@ THEMES = {
         muted="#9da0a6", gutter="#252526", gutter_fg="#858585", border="#333333",
         sel="#264f78", err_bg="#5a1d1d", err_fg="#f48771", btn="#1e1e1e", btn_border="#555555",
         menu_active="#1e1e1e", kw="#569cd6", const="#d7ba7d", num="#b5cea8", wait="#c586c0",
-        comment="#6a9955", ok="#4ec9b0", title_err="#5a1d1d", err_line="#f14c4c", scroll="#424242", scroll_hot="#686868",
+        comment="#6a9955", ok="#4ec9b0", title_err="#5a1d1d", err_line="#f14c4c", scroll="#424242", scroll_hot="#686868", warn="#d19a66",
     ),
     "light": dict(
         bg="#ffffff", panel="#f3f3f3", bar="#e8e8e8", line="#c8c8c8", fg="#1e1e1e",
         muted="#616161", gutter="#f0f0f0", gutter_fg="#8a8a8a", border="#cfcfcf",
         sel="#add6ff", err_bg="#ffd6d6", err_fg="#cc0000", btn="#ffffff", btn_border="#b0b0b0",
         menu_active="#d9d9d9", kw="#0000ff", const="#795e26", num="#098658", wait="#af00db",
-        comment="#008000", ok="#007a62", title_err="#c62828", err_line="#c62828", scroll="#c1c1c1", scroll_hot="#a0a0a0",
+        comment="#008000", ok="#007a62", title_err="#c62828", err_line="#c62828", scroll="#c1c1c1", scroll_hot="#a0a0a0", warn="#b45f06",
     ),
 }
 
@@ -218,11 +220,156 @@ def parse_gpc(text):
     return seq, errors, skipped
 
 
-def parse_cfg(text, binds):
-    seq = []
+WAIT_MS = 7.75      # ms per CFG wait (measured from recordings, com_maxfps 59, sv_padpackets 0)
+TAP_MS = 40         # how long GPC presses a button for a CFG tap (+x;-x with nothing between)
+PRONE_MS = 400      # how long Circle (+stance) is held to go prone (goprone)
+TAP_READ_MAX = 100  # GPC presses up to this long are read back as taps
+TAP_GAP = 4         # minimum release before the same button is pressed again (ms)
+SPREAD_MS = 16      # spacing for several taps of one button in the same CFG tick (ms)
+STICK_ON, STICK_OFF = 60, 30
+
+CUSTOM_CMDS = {
+    "nac", "vel", "inter", "bolt", "broll", "m21", "uav", "adeliaglide", "ubfreeze",
+    "infsprint", "gflip",
+}
+STICK_DIRS = {
+    "forward": ("PS5_LY", -1), "back": ("PS5_LY", 1),
+    "moveleft": ("PS5_LX", -1), "moveright": ("PS5_LX", 1),
+    "left": ("PS5_RX", -1), "right": ("PS5_RX", 1),
+    "lookup": ("PS5_RY", -1), "lookdown": ("PS5_RY", 1),
+}
+AXES = {"PS5_LX", "PS5_LY", "PS5_RX", "PS5_RY"}
+STICK_VB = {axis + ("-" if d < 0 else "+"): "+" + name for name, (axis, d) in STICK_DIRS.items()}
+CMD_ALIASES = {"+activate": "+usereload", "+reload": "+usereload"}
+ALIAS_BUTTONS = {}
+DIGITAL_BUTTONS = [b for b in PS5_BUTTONS if b not in ANALOG]
+PS5_TO_XB = {value: key for key, value in XB_TO_PS5.items()}
+YAW_MAX = 925       # cl_yawspeed that counts as full stick
+YAW_ON, YAW_OFF = 3, 1
+DEFAULT_OPTS = dict(
+    custom={}, lag={}, taps={}, yaw_max=YAW_MAX, expand_vstr=True, combos=True, xbox=False,
+    spins=True, spins_back=False, only=None,
+)
+
+
+def get_opts(opts):
+    merged = dict(DEFAULT_OPTS)
+    if opts:
+        merged.update(opts)
+    return merged
+
+
+def lag_key(value):
+    value = float(value)
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def norm_lag_key(text):
+    return lag_key(text) if NUM_RE.match(text) else None
+
+
+def norm_tap_key(text):
+    text = text.lstrip("+-")
+    if re.match(r"^(PS5|XB1)_\w+$", text.upper()):
+        return to_ps5(text.upper())
+    return text.lower() if re.match(r"^\w+$", text) else None
+
+
+def parse_pairs(text, normalize):
+    """Parse lines like 'key = 12.5'. Returns (dict, list of bad line numbers)."""
+    result = {}
+    bad = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = re.split(r"//|#", raw)[0].strip()
+        if not line:
+            continue
+        parts = re.split(r"\s*[=:\s]\s*", line, maxsplit=1)
+        if len(parts) != 2 or not NUM_RE.match(parts[1].strip()) or float(parts[1]) <= 0:
+            bad.append(number)
+            continue
+        key = normalize(parts[0].strip())
+        if key is None:
+            bad.append(number)
+            continue
+        result[key] = float(parts[1])
+    return result, bad
+
+
+def pairs_text(data):
+    return "\n".join(f"{key} = {value:g}" for key, value in data.items())
+
+
+def combo_name(label, used):
+    base = re.sub(r"\W", "_", label or "converted") or "converted"
+    if base[0].isdigit():
+        base = "s_" + base
+    name, n = base, 2
+    while name.lower() in used:
+        name = f"{base}_{n}"
+        n += 1
+    used.add(name.lower())
+    return name
+
+
+def _is_script(value):
+    if ";" in value:
+        return True
+    first = value.split()[0].lstrip("+-").lower() if value.split() else ""
+    return first in KNOWN_CMDS or value[:1] in "+-"
+
+
+def _add_token(items, errors, token, raw, number, from_col):
+    token = " ".join(token.split())
+    if not token:
+        return
+    if token.startswith("(") and token.endswith(")"):
+        items.append(("note", token))
+        return
+    wm = re.match(r"^wait(?:\s+(\S+))?$", token, re.I)
+    if wm:
+        arg = wm.group(1)
+        if arg is None:
+            items.append(("wait", 1.0))
+        elif NUM_RE.match(arg):
+            items.append(("wait", float(arg)))
+        else:
+            items.append(("waitvar", arg))
+        return
+    parts = token.split()
+    word = parts[0]
+    start = raw.find(word, from_col)
+    if not re.match(r"^[+-]?[A-Za-z_]\w*$", word):
+        errors.append((number, max(start, 0), max(start, 0) + len(word), f"{word} is not a valid command"))
+        return
+    lowered = word.lower()
+    if lowered in ("sv_padpackets", "cl_yawspeed") and len(parts) == 2 and NUM_RE.match(parts[1].strip('"')):
+        items.append(("lag" if lowered == "sv_padpackets" else "yaw", float(parts[1].strip('"'))))
+        return
+    base = word.lstrip("+-").lower()
+    if base in KNOWN_CMDS:
+        items.append(("cmd", word[:len(word) - len(word.lstrip("+-"))] + base + (" " + " ".join(parts[1:]) if len(parts) > 1 else "")))
+        return
+    if len(parts) > 1:
+        items.append(("cvar", token))
+        return
+    hint = suggest(base, KNOWN_CMDS, 0.8)
+    if hint:
+        errors.append((number, max(start, 0), max(start, 0) + len(word), f"{word} is not a known command, did you mean {hint}?"))
+        return
+    items.append(("other", token))
+
+
+def scan_cfg(text, binds):
+    """Split CFG text into blocks (one per set/seta line, plus one for loose command lines).
+    Each block has label, items and lines (the source line number of every item). A block with
+    global_lag set is a bare sv_padpackets line. Applies bind BUTTON_x lines to binds.
+    Returns (blocks, errors, skipped)."""
+    blocks = []
+    main = None
     errors = []
     skipped = 0
     for number, raw in enumerate(text.split("\n"), 1):
+        raw = raw.rstrip("\r")
         line = raw.split("//")[0].strip()
         if not line:
             continue
@@ -245,36 +392,44 @@ def parse_cfg(text, binds):
             else:
                 skipped += 1
             continue
-        if first in SKIP_FIRST or (re.match(r'^[A-Za-z_]\w*\s+"[^"]*"\s*$', line) and first not in KNOWN_CMDS):
+        lm = re.match(r'^(?:(?:seta?|sets|setu)\s+)?sv_padpackets\s+"?(-?\d+(?:\.\d+)?)"?\s*$', line, re.I)
+        if lm:
+            blocks.append({"label": None, "items": [("lag", float(lm.group(1)))], "lines": [number], "global_lag": True})
+            continue
+        sm = re.match(r'^(seta?|sets|setu)\s+([^"]+?)\s+"(.*?)"?\s*$', line, re.I)
+        if sm:
+            name, value = sm.group(2).strip(), sm.group(3).strip()
+            if value and _is_script(value):
+                items = []
+                col = raw.find(value)
+                for token in value.split(";"):
+                    _add_token(items, errors, token, raw, number, max(col, 0))
+                blocks.append({"label": name, "items": items, "lines": [number] * len(items)})
+            else:
+                skipped += 1
+            continue
+        if first in SKIP_FIRST:
             skipped += 1
             continue
-        for token in line.split(";"):
-            token = token.strip()
-            if not token:
-                continue
-            wm = re.match(r"^wait(?:\s+(\S+))?$", token, re.I)
-            if wm:
-                arg = wm.group(1)
-                if arg is None:
-                    seq.append(("wait", 1.0))
-                elif NUM_RE.match(arg):
-                    seq.append(("wait", float(arg)))
-                else:
-                    seq.append(("waitvar", arg))
-                continue
-            word = token.split()[0]
-            if not re.match(r"^[+-]?[A-Za-z_]\w*$", word):
-                start = raw.find(word)
-                errors.append((number, start, start + len(word), f"{word} is not a valid command"))
-                continue
+        if ";" not in line:
+            word = line.split()[0]
             base = word.lstrip("+-").lower()
-            if base not in KNOWN_CMDS:
-                hint = suggest(base, KNOWN_CMDS, 0.8)
-                if hint:
-                    start = raw.find(word)
-                    errors.append((number, start, start + len(word), f"{word} is not a known command, did you mean {hint}?"))
-                    continue
-            seq.append(("cmd", " ".join(token.split())))
+            if len(line.split()) > 1 and base not in KNOWN_CMDS and word[:1] not in "+-":
+                skipped += 1
+                continue
+        if main is None:
+            main = {"label": None, "items": [], "lines": []}
+            blocks.append(main)
+        for token in line.split(";"):
+            before = len(main["items"])
+            _add_token(main["items"], errors, token, raw, number, 0)
+            main["lines"].extend([number] * (len(main["items"]) - before))
+    return blocks, errors, skipped
+
+
+def parse_cfg(text, binds):
+    blocks, errors, skipped = scan_cfg(text, binds)
+    seq = [item for block in blocks for item in block["items"]]
     return seq, errors, skipped
 
 
@@ -284,103 +439,544 @@ def check_code(text, lang, binds):
     return parse_cfg(text, dict(binds))[1]
 
 
-def gpc_to_cfg(text, binds, frame_ms):
-    seq, errors, skipped = parse_gpc(text)
-    state = {}
-    parts = []
-    pending = 0.0
-    unmapped = 0
-    note = None
+def make_resolver(binds, custom=None):
+    custom = custom or {}
+    reverse = {}
+    for button, command in binds.items():
+        reverse.setdefault(str(command).lower(), button)
 
-    def flush():
-        nonlocal pending
-        if pending > 0:
-            parts.append(f"wait {max(1, int(round(pending / frame_ms)))}")
-        pending = 0.0
+    def find(cmd):
+        if cmd in reverse:
+            return reverse[cmd]
+        alias = CMD_ALIASES.get(cmd)
+        if alias and alias in reverse:
+            return reverse[alias]
+        extra = ALIAS_BUTTONS.get(cmd)
+        if extra and not str(binds.get(extra, "")).startswith("+"):
+            return extra
+        return None
+
+    def resolve(sign, base):
+        if base == "gocrouch":
+            return find("+stance"), "pulse"
+        if base == "goprone":
+            return find("+stance"), "prone"
+        if base in STICK_DIRS:
+            axis, d = STICK_DIRS[base]
+            return axis + ("-" if d < 0 else "+"), "hold"
+        if base.split()[0] in CUSTOM_CMDS:
+            if sign == "-":
+                return None, "ignore"
+            mapped = custom.get(base.split()[0])
+            if mapped:
+                return mapped, "pulse"
+            return find("+" + base) or find(base), "pulse"
+        if sign == "":
+            return find(base) or find("+" + base), "pulse"
+        return find("+" + base), "hold"
+
+    return resolve
+
+
+def expand_vstr(items, lines, table, stack=()):
+    """Inline every 'vstr name' with the items of the set called name. Returns (items, lines)."""
+    out_items = []
+    out_lines = []
+    for index, (kind, value) in enumerate(items):
+        line = lines[index] if index < len(lines) else 0
+        words = value.split() if kind == "cmd" else []
+        if words and words[0].lstrip("+-").lower() == "vstr" and len(words) > 1:
+            name = words[1].strip('"').lower()
+            target = table.get(name)
+            if name in stack or len(stack) > 40:
+                out_items.append(("note", f"(vstr {name} loops back)"))
+                out_lines.append(line)
+            elif target is None:
+                out_items.append(("note", f"(vstr {name} not found)"))
+                out_lines.append(line)
+            else:
+                sub_items, sub_lines = expand_vstr(target["items"], target.get("lines", []), table, stack + (name,))
+                out_items.extend(sub_items)
+                out_lines.extend(sub_lines)
+            continue
+        out_items.append((kind, value))
+        out_lines.append(line)
+    return out_items, out_lines
+
+
+def block_to_gpc(items, resolve, unit, tap, prone=PRONE_MS, opts=None):
+    """Convert one block. Returns (lines, unmapped, tight, tight_seqs, missing_lag).
+    tight_seqs are 1-based item numbers where a tap had to be shortened."""
+    opts = get_opts(opts)
+    t = 0.0  # milliseconds
+    cur = unit
+    seq = 0
+    held = {}
+    taps = []
+    holds = []
+    fixed = []
+    notes = []
+    yaws = []
+    missing = set()
+    unmapped = 0
+    for kind, value in items:
+        seq += 1
+        if kind == "wait":
+            t += value * cur
+            continue
+        if kind == "waitvar":
+            notes.append((t, seq, f"wait({value});"))
+            continue
+        if kind == "lag":
+            key = lag_key(value)
+            if key in opts["lag"]:
+                cur = opts["lag"][key]
+            else:
+                cur = unit
+                if key != "0":
+                    missing.add(key)
+            continue
+        if kind == "yaw":
+            if opts["spins"]:
+                pct = max(0, min(100, int(round(value / opts["yaw_max"] * 100))))
+                yaws.append((t, seq, pct))
+            else:
+                notes.append((t, seq, f"// cl_yawspeed {value:g}"))
+            continue
+        if kind in ("note", "cvar", "other"):
+            notes.append((t, seq, "// " + value))
+            continue
+        sign = value[0] if value[0] in "+-" else ""
+        base = value.lstrip("+-").lower()
+        vb, mode = resolve(sign, base)
+        if mode == "ignore":
+            continue
+        if vb is None:
+            unmapped += 1
+            notes.append((t, seq, f"// {value} (no button mapped)"))
+            continue
+        if mode == "pulse":
+            taps.append((t, seq, vb, base))
+        elif mode == "prone":
+            fixed.append((t, seq, vb))
+        elif sign == "+":
+            held.setdefault(vb, (t, seq))
+        elif vb in held:
+            on_t, on_seq = held.pop(vb)
+            if abs(on_t - t) < 1e-6:
+                taps.append((on_t, on_seq, vb, base))
+            else:
+                holds.append((on_t, on_seq, t, seq, vb))
+    for vb, (on_t, on_seq) in held.items():
+        holds.append((on_t, on_seq, None, 0, vb))
+
+    def ms(value):
+        return int(round(value))
+
+    def tap_len(cmd, vb):
+        return opts["taps"].get(cmd) or opts["taps"].get(vb) or tap
+
+    tight = 0
+    tight_seqs = []
+    ivs = []
+    for on_t, on_seq, off_t, off_seq, vb in holds:
+        on = ms(on_t)
+        off = None if off_t is None else max(ms(off_t), on + 1)
+        ivs.append(dict(vb=vb, on=on, seq=on_seq, off=off, off_seq=off_seq, tap=False))
+    for f_t, f_seq, vb in fixed:
+        on = ms(f_t)
+        ivs.append(dict(vb=vb, on=on, seq=f_seq, off=on + int(round(prone)), off_seq=f_seq + 0.5, tap=False))
+    seen = {}
+    for tick, tseq, vb, base in sorted(taps, key=lambda x: (x[0], x[1])):
+        k = seen.get((vb, round(tick, 3)), 0)
+        seen[(vb, round(tick, 3))] = k + 1
+        if k:
+            tight += 1
+            tight_seqs.append(tseq)
+        ivs.append(dict(vb=vb, on=ms(tick) + k * SPREAD_MS, seq=tseq, off=None, off_seq=tseq + 0.5, tap=True, cmd=base.split()[0]))
+    by_vb = {}
+    for iv in ivs:
+        by_vb.setdefault(iv["vb"], []).append(iv)
+    kept = []
+    for vb, group in by_vb.items():
+        group.sort(key=lambda iv: (iv["on"], iv["seq"]))
+        for i, iv in enumerate(group):
+            if not iv["tap"]:
+                kept.append(iv)
+                continue
+            inside = any(o is not iv and not o["tap"] and o["on"] <= iv["on"] and (o["off"] is None or iv["on"] < o["off"]) for o in group)
+            if inside:
+                tight += 1
+                tight_seqs.append(int(iv["seq"]))
+                continue
+            later = [o["on"] for o in group[i + 1:] if o["on"] > iv["on"]]
+            want = tap_len(iv.get("cmd") or "", vb)
+            hold = want
+            if later:
+                avail = later[0] - iv["on"]
+                if avail - TAP_GAP < want:
+                    hold = avail - TAP_GAP if avail - TAP_GAP >= 2 else max(1, avail // 2)
+                    tight += 1
+                    tight_seqs.append(int(iv["seq"]))
+            iv["off"] = iv["on"] + int(round(hold))
+            kept.append(iv)
+    evs = []
+    for iv in kept:
+        evs.append((iv["on"], iv["seq"], "btn", iv["vb"], 100))
+        if iv["off"] is not None:
+            evs.append((iv["off"], iv["off_seq"], "btn", iv["vb"], 0))
+    for n_t, n_seq, text in notes:
+        evs.append((ms(n_t), n_seq, "text", text))
+    for y_t, y_seq, pct in yaws:
+        evs.append((ms(y_t), y_seq, "yaw", pct))
+    evs.sort(key=lambda e: (e[0], e[1]))
+    active = {}
+    yaw_pct = 100
+
+    def axis_value(axis):
+        sides = active.get(axis, set())
+        mag = yaw_pct if axis == "PS5_RX" else 100
+        return (mag if "+" in sides else 0) - (mag if "-" in sides else 0)
+
+    lines = []
+    i = 0
+    while i < len(evs):
+        tm = evs[i][0]
+        while i < len(evs) and evs[i][0] == tm:
+            e = evs[i]
+            if e[2] == "text":
+                lines.append(e[3])
+            elif e[2] == "yaw":
+                yaw_pct = e[3]
+                if active.get("PS5_RX"):
+                    lines.append(f"set_val(PS5_RX, {axis_value('PS5_RX')});")
+            else:
+                vb, val = e[3], e[4]
+                if vb[-1] in "+-" and vb[:-1] in AXES:
+                    axis, side = vb[:-1], vb[-1]
+                    s_ = active.setdefault(axis, set())
+                    if val:
+                        s_.add(side)
+                    else:
+                        s_.discard(side)
+                    lines.append(f"set_val({axis}, {axis_value(axis)});")
+                else:
+                    lines.append(f"set_val({vb}, {val});")
+            i += 1
+        if i < len(evs):
+            lines.append(f"wait({evs[i][0] - tm});")
+    return lines, unmapped, tight, tight_seqs, missing
+
+
+def timing_note(unit, tap):
+    return f"1 wait = {unit:g} ms, tap = {tap:g} ms"
+
+
+def lag_unit(key, opts, default):
+    """Wait length for an sv_padpackets value. Returns (unit, known)."""
+    if key in opts["lag"]:
+        return opts["lag"][key], True
+    return default, key == "0"
+
+
+def cfg_to_gpc(text, binds, frame_ms, tap_ms=TAP_MS, prone_ms=PRONE_MS, opts=None):
+    opts = get_opts(opts)
+    binds = dict(binds)
+    blocks, errors, skipped = scan_cfg(text, binds)
+    resolve = make_resolver(binds, opts["custom"])
+    table = {}
+    for block in blocks:
+        if block["label"] is not None:
+            table[block["label"].lower()] = block
+    source = text.split("\n")
+    only = opts["only"]
+    out = []
+    run = []
+    used = set()
+    unmapped = tight = shown = total = 0
+    marks = {}
+    missing = set()
+    base_unit = frame_ms
+    for block in blocks:
+        if block.get("global_lag"):
+            key = lag_key(block["items"][0][1])
+            base_unit, known = lag_unit(key, opts, frame_ms)
+            if not known:
+                missing.add(key)
+            continue
+        total += 1
+        if only is not None and (block["label"] or "") not in only:
+            continue
+        items, lines = block["items"], block.get("lines", [])
+        if opts["expand_vstr"]:
+            items, lines = expand_vstr(items, lines, table, ((block["label"] or "").lower(),))
+        body, un, ti, seqs, miss = block_to_gpc(items, resolve, base_unit, tap_ms, prone_ms, opts)
+        unmapped += un
+        tight += ti
+        missing |= miss
+        for seq in seqs:
+            number = lines[seq - 1] if 0 < seq <= len(lines) else 0
+            if number and number <= len(source):
+                raw = source[number - 1]
+                marks[number] = (number, len(raw) - len(raw.lstrip()), len(raw.rstrip()), "tap shortened here")
+        if not body:
+            continue
+        shown += 1
+        label = block["label"]
+        if opts["combos"]:
+            name = combo_name(label, used)
+            out.append(f"combo {name} {{")
+            out.extend("\t" + line for line in body)
+            out.append("}")
+            run.append(name)
+        else:
+            if label is not None:
+                out.append(f"// ---- {label} ----")
+            out.extend(body)
+        out.append("")
+    if opts["combos"] and run:
+        out.append("// ---- run these from main { } ----")
+        out.extend(f"// combo_run({name});" for name in run)
+    result = "\n".join(out).rstrip()
+    if opts["xbox"]:
+        result = re.sub(r"PS5_\w+", lambda m: PS5_TO_XB.get(m.group(0), m.group(0)), result)
+    return result, dict(
+        errors=errors, skipped=skipped, unmapped=unmapped, tight=tight,
+        note=timing_note(frame_ms, tap_ms), binds=binds, marks=sorted(marks.values()),
+        lag_missing=sorted(missing, key=float), sets=(shown, total),
+    )
+
+
+def gpc_to_cfg(text, binds, frame_ms, tap_ms=TAP_MS, prone_ms=PRONE_MS, opts=None):
+    opts = get_opts(opts)
+    seq, errors, skipped = parse_gpc(text)
+    effective = dict(binds)
+    for cmd, button in opts["custom"].items():
+        if button:
+            effective[button] = cmd
+    read_max = max([TAP_READ_MAX, tap_ms * 1.5] + [v * 1.5 for v in opts["taps"].values()])
+    yaw_max = opts["yaw_max"]
+    cur_yaw = yaw_max
+    yaws = []
+    t = 0.0
+    counter = 0
+    state = {}
+    start = {}
+    spans = []
+    raws = []
+    unmapped = 0
+
+    def update(vb, on):
+        nonlocal counter
+        if on and not state.get(vb):
+            state[vb] = True
+            counter += 1
+            start[vb] = (t, counter)
+        elif not on and state.get(vb):
+            state[vb] = False
+            counter += 1
+            on_t, on_seq = start.pop(vb)
+            spans.append((on_t, on_seq, t, counter, vb))
 
     for item in seq:
         if item[0] == "wait":
-            pending += item[1]
-            if note is None:
-                frames = max(1, int(round(item[1] / frame_ms)))
-                note = f"Wait: {item[1]:g} ms \u00f7 {frame_ms:.1f} ms \u2248 {frames} frames"
+            t += item[1]
         elif item[0] == "waitvar":
-            flush()
-            parts.append(f"wait {item[1]}")
+            counter += 1
+            raws.append((t, counter, f"wait {item[1]}"))
         else:
             button, value = item[1], item[2]
-            was = state.get(button, 0)
-            state[button] = value
-            command = binds.get(button)
-            pressed = value > 0 and was <= 0
-            released = value <= 0 and was > 0
-            if not (pressed or released):
-                continue
-            if command is None:
-                if button in ANALOG:
-                    skipped += 1
-                else:
-                    unmapped += 1
-                continue
-            if pressed:
-                flush()
-                parts.append(command)
-            elif command.startswith("+"):
-                flush()
-                parts.append("-" + command[1:])
-    flush()
-    result = ";".join(parts) + (";" if parts else "")
-    return result, dict(errors=errors, skipped=skipped, unmapped=unmapped, note=note, binds=binds)
-
-
-def cfg_to_gpc(text, binds, frame_ms):
-    binds = dict(binds)
-    seq, errors, skipped = parse_cfg(text, binds)
-    reverse = {}
-    for button, command in binds.items():
-        reverse.setdefault(command, button)
-    out = []
-    unmapped = 0
-    note = None
-
-    def ms_of(frames):
-        return max(1, int(round(frames * frame_ms)))
-
-    i = 0
-    while i < len(seq):
-        kind, value = seq[i]
-        if kind == "wait":
-            ms = ms_of(value)
-            out.append(f"wait({ms});")
-            if note is None:
-                note = f"Wait: {value:g} frames \u00d7 {frame_ms:.1f} ms \u2248 {ms} ms"
-        elif kind == "waitvar":
-            out.append(f"wait({value});")
-        elif value.startswith("-"):
-            button = reverse.get("+" + value[1:])
-            if button:
-                out.append(f"set_val({button}, 0);")
+            if button in AXES:
+                ramp = opts["spins_back"] and button == "PS5_RX"
+                on_v, off_v = (YAW_ON, YAW_OFF) if ramp else (STICK_ON, STICK_OFF)
+                if ramp and abs(value) >= off_v:
+                    n = max(1, int(round(abs(value) / 100 * yaw_max)))
+                    if abs(n - cur_yaw) >= max(1, yaw_max * 0.01):
+                        cur_yaw = n
+                        yaws.append((t, counter + 0.5, n))
+                update(button + "-", state.get(button + "-") and value < -off_v or value <= -on_v)
+                update(button + "+", state.get(button + "+") and value > off_v or value >= on_v)
+            elif button in ANALOG:
+                skipped += 1
             else:
-                unmapped += 1
+                update(button, value > 0)
+    for vb, (on_t, on_seq) in start.items():
+        spans.append((on_t, on_seq, None, 0, vb))
+
+    def tick(ms_value):
+        return int(round(ms_value / frame_ms))
+
+    events = []
+    for on_t, on_seq, off_t, off_seq, vb in spans:
+        if vb in STICK_VB:
+            command = STICK_VB[vb]
         else:
-            button = reverse.get(value)
-            if button is None:
+            command = effective.get(vb)
+            if command is None:
                 unmapped += 1
-            elif value.startswith("+"):
-                out.append(f"set_val({button}, 100);")
+                continue
+        on_k = tick(on_t)
+        if not command.startswith("+"):
+            events.append((on_k, on_seq, command))
+            continue
+        release = "-" + command[1:]
+        if command == "+stance" and vb not in STICK_VB and off_t is not None:
+            length = off_t - on_t
+            if length <= read_max:
+                events.append((on_k, on_seq, "gocrouch"))
+                continue
+            if length >= prone_ms * 0.75:
+                events.append((on_k, on_seq, "goprone"))
+                continue
+        if vb in STICK_VB:
+            if off_t is None:
+                events.append((on_k, on_seq, command))
+            elif tick(off_t) > on_k:
+                events.append((on_k, on_seq, command))
+                events.append((tick(off_t), off_seq, release))
+            continue
+        if off_t is not None and off_t - on_t <= read_max:
+            events.append((on_k, on_seq, command))
+            events.append((on_k, on_seq + 0.5, release))
+        else:
+            events.append((on_k, on_seq, command))
+            if off_t is not None:
+                events.append((tick(off_t), off_seq, release))
+    for r_t, r_seq, text_ in raws:
+        events.append((tick(r_t), r_seq, text_))
+    for y_t, y_seq, n in yaws:
+        events.append((tick(y_t), y_seq, f"cl_yawspeed {n}"))
+    events.sort(key=lambda e: (e[0], e[1]))
+    parts = []
+    prev = 0
+    for k, _, command in events:
+        if k > prev:
+            parts.append(f"wait {k - prev}")
+            prev = k
+        parts.append(command)
+    result = ";".join(parts) + (";" if parts else "")
+    return result, dict(errors=errors, skipped=skipped, unmapped=unmapped, tight=0,
+                        note=timing_note(frame_ms, tap_ms), binds=binds, marks=[], lag_missing=[], sets=(0, 0))
+
+
+def _timeline_before(items, resolve, unit, opts, read_max):
+    t = 0.0
+    cur = unit
+    out = []
+    pressed = {}
+    for kind, value in items:
+        if kind == "wait":
+            t += value * cur
+        elif kind == "lag":
+            cur = opts["lag"].get(lag_key(value), unit)
+        elif kind == "cmd":
+            sign = value[0] if value[0] in "+-" else ""
+            base = value.lstrip("+-").lower()
+            vb, mode = resolve(sign, base)
+            if mode == "ignore" or vb is None:
+                continue
+            if sign == "-":
+                # holds this short are read back as taps, so their release time is not comparable
+                if t - pressed.get(base, -1e9) <= read_max:
+                    continue
+                out.append((t, "release", base))
             else:
-                hold = ms_of(1)
-                if i + 1 < len(seq) and seq[i + 1][0] in ("wait", "waitvar"):
-                    next_kind, next_value = seq[i + 1]
-                    i += 1
-                    hold = ms_of(next_value) if next_kind == "wait" else next_value
-                    if note is None and next_kind == "wait":
-                        note = f"Wait: {next_value:g} frames \u00d7 {frame_ms:.1f} ms \u2248 {hold} ms"
-                out.append(f"set_val({button}, 100);")
-                out.append(f"wait({hold});")
-                out.append(f"set_val({button}, 0);")
-        i += 1
-    return "\n".join(out), dict(errors=errors, skipped=skipped, unmapped=unmapped, note=note, binds=binds)
+                pressed[base] = t
+                out.append((t, "press", base))
+    return out
+
+
+def _timeline_after(cfg, frame_ms):
+    tick = 0.0
+    out = []
+    for token in cfg.split(";"):
+        token = " ".join(token.split())
+        if not token:
+            continue
+        m = re.match(r"^wait(?:\s+(\d+(?:\.\d+)?))?$", token, re.I)
+        if m:
+            tick += float(m.group(1) or 1)
+            continue
+        sign = token[0] if token[0] in "+-" else ""
+        base = token.lstrip("+-").lower()
+        if base.split()[0] not in KNOWN_CMDS:
+            continue
+        out.append((tick * frame_ms, "release" if sign == "-" else "press", base))
+    return out
+
+
+def _compare(before, after, tolerance):
+    groups = {}
+    for tm, kind, key in before:
+        groups.setdefault((kind, key), ([], []))[0].append(tm)
+    for tm, kind, key in after:
+        groups.setdefault((kind, key), ([], []))[1].append(tm)
+    worst = 0.0
+    problems = []
+    for (kind, key), (a, b) in groups.items():
+        if kind == "release" and (not a or not b):
+            continue
+        a.sort()
+        b.sort()
+        if len(a) != len(b):
+            problems.append(f"{kind} {key}: {len(a)} before, {len(b)} after")
+            continue
+        for x, y in zip(a, b):
+            drift = abs(x - y)
+            worst = max(worst, drift)
+            if drift > tolerance:
+                problems.append(f"{kind} {key}: {x:.1f} ms became {y:.1f} ms")
+    return worst, problems
+
+
+def round_trip(text, binds, frame_ms, tap_ms=TAP_MS, prone_ms=PRONE_MS, opts=None):
+    """Convert every set to GPC and back to CFG, and report how far each command's timing moved."""
+    opts = get_opts(opts)
+    binds = dict(binds)
+    blocks, errors, skipped = scan_cfg(text, binds)
+    resolve = make_resolver(binds, opts["custom"])
+    table = {b["label"].lower(): b for b in blocks if b["label"] is not None}
+    tolerance = frame_ms
+    read_max = max([TAP_READ_MAX, tap_ms * 1.5] + [v * 1.5 for v in opts["taps"].values()])
+    back_opts = dict(opts, spins_back=True)
+    base_unit = frame_ms
+    rows = []
+    bad = 0
+    for block in blocks:
+        if block.get("global_lag"):
+            base_unit = lag_unit(lag_key(block["items"][0][1]), opts, frame_ms)[0]
+            continue
+        items, lines = block["items"], block.get("lines", [])
+        if opts["expand_vstr"]:
+            items, lines = expand_vstr(items, lines, table, ((block["label"] or "").lower(),))
+        body = block_to_gpc(items, resolve, base_unit, tap_ms, prone_ms, opts)[0]
+        before = _timeline_before(items, resolve, base_unit, opts, read_max)
+        if not body or not before:
+            continue
+        back, _ = gpc_to_cfg("\n".join(body), binds, frame_ms, tap_ms, prone_ms, back_opts)
+        after = _timeline_after(back, frame_ms)
+        worst, problems = _compare(before, after, tolerance)
+        rows.append((block["label"] or "(loose commands)", len(before), worst, problems))
+        bad += 1 if problems else 0
+    out = [
+        "Round-trip check: CFG to GPC and back to CFG",
+        f"A command is flagged when it moves more than one wait ({frame_ms:g} ms).",
+        "Holds shorter than about 100 ms are read back as taps, so only their start is compared.",
+        "Waits changed by the lag table are measured against the default wait here, so some drift is expected for them.",
+        "",
+        f"{'Set':<28}{'Events':>7}{'Max drift':>12}  Result",
+    ]
+    for label, count, worst, problems in rows:
+        out.append(f"{label[:27]:<28}{count:>7}{worst:>9.1f} ms  {'OK' if not problems else 'DRIFT'}")
+        for problem in problems[:3]:
+            out.append("    " + problem)
+        if len(problems) > 3:
+            out.append(f"    and {len(problems) - 3} more")
+    if not rows:
+        out.append("(nothing to check)")
+    out.append("")
+    out.append(f"{len(rows) - bad} of {len(rows)} sets came back unchanged." if rows else "")
+    return "\n".join(out)
 
 
 def event_lines(events, last=0.0):
@@ -628,6 +1224,7 @@ class Editor(tk.Frame):
         for tag in ("kw", "const", "num", "wait", "comment"):
             self.text.tag_configure(tag, foreground=theme[tag])
         self.text.tag_configure("errline", background=theme["err_bg"])
+        self.text.tag_configure("warn", foreground=theme["warn"], underline=True)
         self.text.tag_configure("hl", background=theme["sel"])
         self.text.tag_configure("err", foreground=theme["err_fg"], underline=True)
         self.text.tag_raise("err")
@@ -702,6 +1299,12 @@ class Editor(tk.Frame):
     def clear_errors(self):
         self.text.tag_remove("err", "1.0", "end")
         self.text.tag_remove("errline", "1.0", "end")
+        self.text.tag_remove("warn", "1.0", "end")
+
+    def mark_warnings(self, marks):
+        self.text.tag_remove("warn", "1.0", "end")
+        for number, start, end, _ in marks:
+            self.text.tag_add("warn", f"{number}.{start}", f"{number}.{end}")
 
     def mark_errors(self, errors):
         self.clear_errors()
@@ -733,10 +1336,17 @@ class App:
         if self.theme_name not in THEMES:
             self.theme_name = "dark"
         self.auto_detect = tk.BooleanVar(value=self.cfg.get("auto_detect", True))
-        self.fps_text = tk.StringVar(value=str(self.cfg.get("fps", 59)))
-        self.fps_auto = tk.BooleanVar(value=self.cfg.get("fps_auto", True))
-        self.fps_label = tk.StringVar()
+        self.wait_text = tk.StringVar(value=str(self.cfg.get("wait_ms", WAIT_MS)))
+        self.tap_text = tk.StringVar(value=str(self.cfg.get("tap_ms", TAP_MS)))
+        self.prone_text = tk.StringVar(value=str(self.cfg.get("prone_ms", PRONE_MS)))
         self.in_type = tk.StringVar(value="GPC")
+        self.expand_vstr = tk.BooleanVar(value=self.cfg.get("expand_vstr", True))
+        self.use_combos = tk.BooleanVar(value=self.cfg.get("combos", True))
+        self.xbox = tk.BooleanVar(value=self.cfg.get("xbox", False))
+        self.spins = tk.BooleanVar(value=self.cfg.get("spins", True))
+        self.spins_back = tk.BooleanVar(value=self.cfg.get("spins_back", False))
+        self.only = None
+        self.tool_win = None
         self.out_type = tk.StringVar(value="CFG")
         self.paths = {"in": None, "out": None}
         self.binds = dict(DEFAULT_BINDS)
@@ -779,8 +1389,14 @@ class App:
         self.cfg.update(
             theme=self.theme_name,
             auto_detect=self.auto_detect.get(),
-            fps=self.fps_text.get(),
-            fps_auto=self.fps_auto.get(),
+            wait_ms=self.wait_text.get(),
+            tap_ms=self.tap_text.get(),
+            prone_ms=self.prone_text.get(),
+            expand_vstr=self.expand_vstr.get(),
+            combos=self.use_combos.get(),
+            xbox=self.xbox.get(),
+            spins=self.spins.get(),
+            spins_back=self.spins_back.get(),
         )
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as handle:
@@ -864,7 +1480,6 @@ class App:
             self.editors[key].set(value)
         self.refresh_tabs()
         self.rehighlight()
-        self.update_fps_label()
 
     def label(self, parent, text="", fg=None, bg=None, **kw):
         return tk.Label(parent, text=text, bg=bg or parent.cget("bg"), fg=fg or self.t["fg"], font=self.ui, **kw)
@@ -874,7 +1489,7 @@ class App:
         bar = tk.Frame(self.root, bg=t["bar"], height=30)
         bar.pack(fill="x")
         bar.pack_propagate(False)
-        for name in ("File", "Add", "Preferences", "Help"):
+        for name in ("File", "Add", "Tools", "Preferences", "Help"):
             item = self.label(bar, name, padx=12, pady=4)
             item.pack(side="left", padx=2, pady=2)
             item.bind("<Enter>", lambda e, w=item: w.configure(bg=t["menu_active"]))
@@ -907,8 +1522,20 @@ class App:
         elif name == "Add":
             menu.add_command(label="GPC\u2026  add this code to a Zen script", command=lambda: self.add_to("GPC"))
             menu.add_command(label="CFG\u2026  add this code to a config file", command=lambda: self.add_to("CFG"))
+        elif name == "Tools":
+            menu.add_command(label="Set picker\u2026", command=self.open_sets)
+            menu.add_command(label="Button mapping\u2026", command=self.open_mapping)
+            menu.add_command(label="Timing settings\u2026", command=self.open_timing)
+            menu.add_separator()
+            menu.add_command(label="Round-trip check", command=self.round_trip_check)
         elif name == "Preferences":
             menu.add_checkbutton(label="Auto-detect input type", variable=self.auto_detect, command=self.on_pref)
+            menu.add_separator()
+            menu.add_checkbutton(label="Wrap each set in a combo", variable=self.use_combos, command=self.on_opt)
+            menu.add_checkbutton(label="Expand vstr chains", variable=self.expand_vstr, command=self.on_opt)
+            menu.add_checkbutton(label="Spins: cl_yawspeed to stick strength", variable=self.spins, command=self.on_opt)
+            menu.add_checkbutton(label="GPC to CFG: stick strength to cl_yawspeed", variable=self.spins_back, command=self.on_opt)
+            menu.add_checkbutton(label="Output Xbox button names (XB1_)", variable=self.xbox, command=self.on_opt)
             menu.add_separator()
             theme = tk.StringVar(value=self.theme_name)
             menu.add_radiobutton(label="Dark mode", variable=theme, value="dark", command=lambda: self.set_theme("dark"))
@@ -918,6 +1545,7 @@ class App:
             menu.add_command(label="Button reference (PS5 \u2194 config)", command=lambda: self.show_info("Button reference", self.text_buttons()))
             menu.add_command(label="Wait and frame conversion", command=lambda: self.show_info("Wait and frame conversion", self.text_wait()))
             menu.add_command(label="Press and release rules", command=lambda: self.show_info("Press and release rules", self.text_rules()))
+            menu.add_command(label="New in 1.1", command=lambda: self.show_info("New in 1.1", self.text_features()))
             menu.add_separator()
             menu.add_command(label="About", command=lambda: self.show_info("About", self.text_about()))
             menu.add_separator()
@@ -948,20 +1576,15 @@ class App:
         self.detect_label = self.label(bar, "", fg=t["ok"])
         self.detect_label.pack(side="left", padx=6)
         sep()
-        self.label(bar, "Frame rate", **muted).pack(side="left", padx=(0, 6))
-        entry = tk.Entry(
-            bar, textvariable=self.fps_text, width=6, justify="right", bg=t["btn"], fg=t["fg"],
-            insertbackground=t["fg"], relief="flat", highlightthickness=1, highlightbackground=t["btn_border"],
-            highlightcolor=t["btn_border"], font=self.mono,
-        )
-        entry.pack(side="left")
-        entry.bind("<KeyRelease>", self.on_fps_typed)
-        self.label(bar, "", fg=t["muted"], textvariable=self.fps_label).pack(side="left", padx=6)
-        tk.Checkbutton(
-            bar, text="Auto-detect", variable=self.fps_auto, command=self.on_fps_auto, bg=t["panel"],
-            fg=t["muted"], selectcolor=t["btn"], activebackground=t["panel"], activeforeground=t["fg"],
-            highlightthickness=0, bd=0, font=self.ui,
-        ).pack(side="left", padx=6)
+        for caption, var in (("ms per wait", self.wait_text), ("Tap ms", self.tap_text), ("Prone ms", self.prone_text)):
+            self.label(bar, caption, **muted).pack(side="left", padx=(0, 6))
+            entry = tk.Entry(
+                bar, textvariable=var, width=5, justify="right", bg=t["btn"], fg=t["fg"],
+                insertbackground=t["fg"], relief="flat", highlightthickness=1, highlightbackground=t["btn_border"],
+                highlightcolor=t["btn_border"], font=self.mono,
+            )
+            entry.pack(side="left", padx=(0, 10))
+            entry.bind("<KeyRelease>", self.on_timing_typed)
         self.button(bar, "Convert", lambda: self.convert(True)).pack(side="right", padx=(8, 14), pady=9)
         self.rec_btn = self.button(bar, "\u25cf Record", self.toggle_record)
         self.rec_btn.pack(side="right", padx=4, pady=9)
@@ -1080,6 +1703,7 @@ class App:
             self.set_msg("Finish the recording before changing the theme")
             return
         self.close_add()
+        self.close_tool()
         self.theme_name = name
         self.save_config()
         self.build()
@@ -1109,6 +1733,7 @@ class App:
         self.editors["in"].highlight(self.in_type.get())
 
     def on_paste(self):
+        self.only = None
         self.apply_detection()
         self.editors["in"].highlight(self.in_type.get())
         if self.auto_detect.get():
@@ -1125,62 +1750,104 @@ class App:
             self.update_status_input()
             self.refresh_tabs()
 
-    def fps(self):
+    def number(self, var, default):
         try:
-            value = float(self.fps_text.get())
+            value = float(var.get())
             if value > 0:
                 return value
         except ValueError:
             pass
-        return 59.0
+        return default
 
-    def update_fps_label(self):
-        self.fps_label.set(f"fps ({1000.0 / self.fps():.1f} ms)")
+    def wait_ms(self):
+        return self.number(self.wait_text, WAIT_MS)
 
-    def on_fps_typed(self, event=None):
-        self.fps_auto.set(False)
-        self.update_fps_label()
+    def tap_ms(self):
+        return self.number(self.tap_text, TAP_MS)
+
+    def prone_ms(self):
+        return self.number(self.prone_text, PRONE_MS)
+
+    def on_timing_typed(self, event=None):
         self.save_config()
 
-    def on_fps_auto(self):
-        self.refresh_fps()
-        self.save_config()
+    def numeric_map(self, key):
+        data = self.cfg.get(key, {})
+        out = {}
+        if isinstance(data, dict):
+            for name, value in data.items():
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    out[name] = value
+        return out
 
-    def refresh_fps(self):
-        if not self.fps_auto.get():
-            return
-        for key in ("in", "out"):
-            m = re.search(r'com_maxfps\s+"?(\d+(?:\.\d+)?)"?', self.editors[key].get())
-            if m and float(m.group(1)) > 0:
-                self.fps_text.set(m.group(1))
-                break
-        self.update_fps_label()
+    def yaw_max(self):
+        try:
+            value = float(self.cfg.get("yaw_max", YAW_MAX))
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+        return float(YAW_MAX)
+
+    def opts(self, only=True):
+        mapping = self.cfg.get("custom_map", {})
+        return dict(
+            custom=dict(mapping) if isinstance(mapping, dict) else {},
+            lag=self.numeric_map("lag_table"),
+            taps=self.numeric_map("tap_map"),
+            yaw_max=self.yaw_max(),
+            expand_vstr=self.expand_vstr.get(),
+            combos=self.use_combos.get(),
+            xbox=self.xbox.get(),
+            spins=self.spins.get(),
+            spins_back=self.spins_back.get(),
+            only=self.only if only else None,
+        )
+
+    def on_opt(self):
+        self.save_config()
+        if self.editors["in"].get().strip():
+            self.convert(False)
 
     def convert(self, notify):
         editor = self.editors["in"]
-        self.refresh_fps()
         if self.auto_detect.get():
             self.apply_detection()
         text = editor.get()
-        frame_ms = 1000.0 / self.fps()
+        frame_ms = self.wait_ms()
+        tap_ms = self.tap_ms()
+        prone_ms = self.prone_ms()
+        opts = self.opts()
         if self.in_type.get() == "GPC":
-            result, info = gpc_to_cfg(text, self.binds, frame_ms)
+            result, info = gpc_to_cfg(text, self.binds, frame_ms, tap_ms, prone_ms, opts)
         else:
-            result, info = cfg_to_gpc(text, self.binds, frame_ms)
+            result, info = cfg_to_gpc(text, self.binds, frame_ms, tap_ms, prone_ms, opts)
             self.binds = info["binds"]
         self.editors["out"].set(result)
         self.refresh_tabs()
         self.rehighlight()
         errors = info["errors"]
         editor.mark_errors(errors)
+        editor.mark_warnings(info.get("marks", []))
         self.st_wait.configure(text=info["note"] or "")
         summary = []
         if errors:
             summary.append(f"{len(errors)} error(s)")
         if info["unmapped"]:
-            summary.append(f"{info['unmapped']} unmapped")
+            summary.append(f"{info['unmapped']} unmapped (Tools > Button mapping)")
+        if info.get("tight"):
+            summary.append(f"{info['tight']} tight taps (underlined)")
+        if info.get("lag_missing"):
+            summary.append("no lag value for sv_padpackets " + ", ".join(info["lag_missing"]))
         if info["skipped"]:
             summary.append(f"{info['skipped']} skipped")
+        shown, total = info.get("sets", (0, 0))
+        if self.only is not None and self.in_type.get() == "CFG":
+            summary.append(f"{shown} of {total} sets")
         self.set_msg("Converted" + (": " + ", ".join(summary) if summary else ""))
         if errors and notify:
             self.error_popup(f"Line {errors[0][0]}: {errors[0][3]}")
@@ -1215,6 +1882,7 @@ class App:
         self.detected = extension not in (".gpc", ".cfg")
         self.paths["in"] = path
         self.paths["out"] = None
+        self.only = None
         self.editors["in"].set(content)
         self.add_recent(path)
         self.update_status_input()
@@ -1420,6 +2088,8 @@ class App:
             where = f"Added to {name}, lines {first}\u2013{last}. It is at the very end of the file: open it and press Ctrl+End to jump there."
             if combo:
                 where += f" Your code is in combo {combo}, run it with combo_run({combo}); inside main."
+            elif lang == "GPC" and re.search(r"(?m)^combo\s+\w+", code):
+                where += " The combos sit at the top level. Call each one from main with combo_run(name);."
             elif lang == "GPC":
                 where += " In Zen Studio, move it inside main { } or a combo if it is not already."
             set_status(where, t["ok"])
@@ -1438,6 +2108,261 @@ class App:
         win.bind("<Escape>", lambda e: self.close_add())
         entry.focus_set()
         self.fade_in(win)
+
+    def close_tool(self):
+        if self.tool_win is not None:
+            try:
+                self.tool_win.destroy()
+            except tk.TclError:
+                pass
+            self.tool_win = None
+
+    def make_dialog(self, title, width, height):
+        self.close_tool()
+        t = self.t
+        win = tk.Toplevel(self.root)
+        self.hide(win)
+        win.title(title)
+        win.configure(bg=t["panel"])
+        win.transient(self.root)
+        win.minsize(min(width, 420), min(height, 400))
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+        win.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+        win.protocol("WM_DELETE_WINDOW", self.close_tool)
+        win.bind("<Escape>", lambda e: self.close_tool())
+        self.tool_win = win
+        return win
+
+    def dialog_head(self, win, title, hint, width):
+        t = self.t
+        buttons = tk.Frame(win, bg=t["panel"])
+        buttons.pack(side="bottom", fill="x", padx=18, pady=14)
+        status = tk.Label(
+            win, text="", bg=t["panel"], fg=t["muted"], font=self.ui, wraplength=width - 60, justify="left", anchor="w",
+        )
+        status.pack(side="bottom", fill="x", padx=18, pady=(8, 0))
+        tk.Label(win, text=title, bg=t["panel"], fg=t["fg"], font=(self.ui[0], 13, "bold")).pack(pady=(16, 2))
+        tk.Label(
+            win, text=hint, bg=t["panel"], fg=t["muted"], font=self.ui, wraplength=width - 60, justify="center",
+        ).pack(padx=18)
+        return buttons, status
+
+    def input_text(self, parent, height, content):
+        t = self.t
+        box = tk.Text(
+            parent, height=height, wrap="none", undo=True, font=self.mono, bg=t["btn"], fg=t["fg"],
+            insertbackground=t["fg"], relief="flat", highlightthickness=1, highlightbackground=t["btn_border"],
+            highlightcolor=t["btn_border"], padx=8, pady=6,
+        )
+        box.insert("1.0", content)
+        return box
+
+    def open_mapping(self):
+        t = self.t
+        width, height = 460, 600
+        win = self.make_dialog("Button mapping", width, height)
+        buttons, status = self.dialog_head(
+            win, "Button mapping",
+            "Pick the Zen button each custom command is pressed with. Commands left on (none) stay as comments.", width,
+        )
+        grid = tk.Frame(win, bg=t["panel"])
+        grid.pack(fill="x", padx=18, pady=12)
+        current = self.cfg.get("custom_map", {})
+        current = current if isinstance(current, dict) else {}
+        values = ["(none)"] + DIGITAL_BUTTONS
+        chosen = {}
+        for row, cmd in enumerate(sorted(CUSTOM_CMDS)):
+            self.label(grid, "+" + cmd).grid(row=row, column=0, sticky="w", pady=3)
+            var = tk.StringVar(value=current.get(cmd, "(none)") if current.get(cmd) in values else "(none)")
+            box = ttk.Combobox(grid, textvariable=var, values=values, state="readonly", width=18)
+            box.grid(row=row, column=1, padx=(16, 0), pady=3, sticky="w")
+            chosen[cmd] = var
+
+        def save():
+            mapping = {cmd: var.get() for cmd, var in chosen.items() if var.get() != "(none)"}
+            self.cfg["custom_map"] = mapping
+            self.save_config()
+            used = {}
+            for cmd, button in mapping.items():
+                used.setdefault(button, []).append(cmd)
+            clash = [f"{button} ({', '.join(cmds)})" for button, cmds in used.items() if len(cmds) > 1]
+            if clash:
+                status.configure(text="Saved. Shared buttons: " + "; ".join(clash), fg=t["err_line"])
+            else:
+                status.configure(text="Saved.", fg=t["ok"])
+            self.on_opt()
+
+        self.button(buttons, "Save", save).pack(side="right")
+        self.button(buttons, "Close", self.close_tool).pack(side="right", padx=(0, 8))
+        self.fade_in(win)
+
+    def open_timing(self):
+        t = self.t
+        width, height = 580, 720
+        win = self.make_dialog("Timing settings", width, height)
+        buttons, status = self.dialog_head(
+            win, "Timing settings", "Values you measured from your own recordings. One entry per line.", width,
+        )
+
+        def section(title, hint, rows, content):
+            tk.Label(win, text=title, bg=t["panel"], fg=t["fg"], font=(self.ui[0], 10, "bold"), anchor="w").pack(
+                fill="x", padx=18, pady=(12, 0))
+            tk.Label(
+                win, text=hint, bg=t["panel"], fg=t["muted"], font=self.ui, anchor="w", justify="left",
+                wraplength=width - 60,
+            ).pack(fill="x", padx=18)
+            box = self.input_text(win, rows, content)
+            box.pack(fill="x", padx=18, pady=(4, 0))
+            return box
+
+        lag_box = section(
+            "Lag table (sv_padpackets)",
+            "Length of one wait in ms for each value, like  2 = 9.5. After a sv_padpackets line the converter switches to it. "
+            "Values you leave out use the ms per wait box in the toolbar.",
+            6, pairs_text(self.numeric_map("lag_table")),
+        )
+        tap_box = section(
+            "Tap length per command or button",
+            "Like  attack = 50  or  PS5_R1 = 30. Anything not listed uses the Tap ms box in the toolbar.",
+            6, pairs_text(self.numeric_map("tap_map")),
+        )
+        row = tk.Frame(win, bg=t["panel"])
+        row.pack(fill="x", padx=18, pady=(14, 0))
+        self.label(row, "Spin: cl_yawspeed at full stick").pack(side="left")
+        yaw_var = tk.StringVar(value=f"{self.yaw_max():g}")
+        entry = tk.Entry(
+            row, textvariable=yaw_var, width=7, justify="right", bg=t["btn"], fg=t["fg"], insertbackground=t["fg"],
+            relief="flat", highlightthickness=1, highlightbackground=t["btn_border"], highlightcolor=t["btn_border"],
+            font=self.mono,
+        )
+        entry.pack(side="left", padx=10)
+
+        def save():
+            lag, bad_lag = parse_pairs(lag_box.get("1.0", "end"), norm_lag_key)
+            taps, bad_tap = parse_pairs(tap_box.get("1.0", "end"), norm_tap_key)
+            try:
+                yaw = float(yaw_var.get())
+                if yaw <= 0:
+                    raise ValueError
+            except ValueError:
+                status.configure(text="Spin max must be a number above 0.", fg=t["err_line"])
+                return
+            if bad_lag or bad_tap:
+                parts = []
+                if bad_lag:
+                    parts.append("lag table line " + ", ".join(map(str, bad_lag)))
+                if bad_tap:
+                    parts.append("tap list line " + ", ".join(map(str, bad_tap)))
+                status.configure(text="Cannot read " + "; ".join(parts) + ". Use  name = number.", fg=t["err_line"])
+                return
+            self.cfg["lag_table"] = lag
+            self.cfg["tap_map"] = taps
+            self.cfg["yaw_max"] = yaw
+            self.save_config()
+            status.configure(text="Saved.", fg=t["ok"])
+            self.on_opt()
+
+        self.button(buttons, "Save", save).pack(side="right")
+        self.button(buttons, "Close", self.close_tool).pack(side="right", padx=(0, 8))
+        self.fade_in(win)
+
+    def open_sets(self):
+        if self.in_type.get() != "CFG":
+            self.show_info("Set picker", "The set picker works on CFG input. Set the input type to CFG first.")
+            return
+        blocks = scan_cfg(self.editors["in"].get(), dict(self.binds))[0]
+        labels = []
+        for block in blocks:
+            if block.get("global_lag"):
+                continue
+            label = block["label"] or ""
+            if label not in labels:
+                labels.append(label)
+        if not labels:
+            self.show_info("Set picker", "No sets found in the input. Paste or open a CFG file first.")
+            return
+        t = self.t
+        width, height = 520, 620
+        win = self.make_dialog("Set picker", width, height)
+        buttons, status = self.dialog_head(
+            win, "Set picker", "Choose the sets to convert, or export every set into one .gpc file.", width,
+        )
+        frame = tk.Frame(win, bg=t["border"], padx=1, pady=1)
+        frame.pack(fill="both", expand=True, padx=18, pady=(12, 0))
+        box = tk.Listbox(
+            frame, selectmode="extended", bg=t["bg"], fg=t["fg"], selectbackground=t["sel"], selectforeground=t["fg"],
+            relief="flat", highlightthickness=0, activestyle="none", font=self.mono, exportselection=False,
+        )
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=box.yview, style="Vertical.TScrollbar")
+        box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        box.pack(side="left", fill="both", expand=True)
+        for label in labels:
+            box.insert("end", label or "(loose commands)")
+        if self.only is None:
+            box.selection_set(0, "end")
+        else:
+            for index, label in enumerate(labels):
+                if label in self.only:
+                    box.selection_set(index)
+
+        def convert_selected():
+            picked = [labels[i] for i in box.curselection()]
+            if not picked:
+                status.configure(text="Pick at least one set.", fg=t["err_line"])
+                return
+            self.only = set(picked) if len(picked) < len(labels) else None
+            self.close_tool()
+            self.convert(False)
+
+        def export_all():
+            self.close_tool()
+            self.export_all_sets()
+
+        self.button(buttons, "Convert selected", convert_selected).pack(side="right")
+        self.button(buttons, "Export all\u2026", export_all).pack(side="right", padx=(0, 8))
+        self.button(buttons, "Select all", lambda: box.selection_set(0, "end")).pack(side="right", padx=(0, 8))
+        self.fade_in(win)
+
+    def export_all_sets(self):
+        text = self.editors["in"].get()
+        result, info = cfg_to_gpc(
+            text, self.binds, self.wait_ms(), self.tap_ms(), self.prone_ms(), self.opts(only=False))
+        if not result:
+            self.show_info("Export", "Nothing to export.")
+            return
+        source = self.paths["in"]
+        name = (os.path.splitext(os.path.basename(source))[0] if source else "script") + ".gpc"
+        options = dict(
+            parent=self.root, defaultextension=".gpc", filetypes=[("GPC files", "*.gpc"), ("All files", "*.*")],
+            initialfile=name,
+        )
+        if source and os.path.isdir(os.path.dirname(source)):
+            options["initialdir"] = os.path.dirname(source)
+        path = filedialog.asksaveasfilename(**options)
+        if not path:
+            return
+        try:
+            with open(path, "wb") as handle:
+                handle.write(encode_text(result + "\n", "utf-8", "\n"))
+        except OSError as exc:
+            self.error_popup(f"Could not save the file: {exc.strerror or exc}")
+            return
+        self.add_recent(path)
+        self.set_msg(f"Exported {info['sets'][0]} sets to {os.path.basename(path)}")
+        self.toast("sets exported!")
+
+    def round_trip_check(self):
+        if self.in_type.get() != "CFG":
+            self.show_info("Round-trip check", "The round-trip check works on CFG input. Set the input type to CFG first.")
+            return
+        text = self.editors["in"].get()
+        if not text.strip():
+            self.show_info("Round-trip check", "Paste or open a CFG file first.")
+            return
+        report = round_trip(text, self.binds, self.wait_ms(), self.tap_ms(), self.prone_ms(), self.opts(only=False))
+        self.show_info("Round-trip check", report)
 
     def close_popup(self):
         if self.popup is not None:
@@ -1586,13 +2511,18 @@ class App:
 
     def text_wait(self):
         return (
-            "GPC wait() counts milliseconds. A CFG wait counts game frames.\n\n"
-            "frames = round(ms / frame time), minimum 1\n"
-            "ms     = round(frames x frame time)\n"
-            "frame time = 1000 / frame rate\n\n"
-            "With Auto-detect on, the frame rate is read from com_maxfps in any CFG text in the editors. "
-            "Typing a number into the frame rate box switches to manual.\n\n"
-            "Waits shorter than one frame cannot be reproduced exactly in a CFG."
+            "GPC wait() counts milliseconds. A CFG wait counts engine ticks.\n\n"
+            "ms per wait: how long one CFG wait lasts. The default 7.75 was measured in IW4x at "
+            "com_maxfps 59 and sv_padpackets 0, so it does not follow com_maxfps. "
+            "Change it if you measure something different.\n\n"
+            "A hold such as +x;wait N;-x keeps its length: N waits = N x ms per wait.\n\n"
+            "Tap ms: a CFG tap (+x;-x with nothing between) has no length, but GPC needs one, "
+            "so it is pressed for this long. The next wait is measured from the press, so the "
+            "total timing stays correct. Going GPC to CFG, presses up to about 100 ms are read "
+            "as taps.\n\n"
+            "Prone ms: gocrouch is a tap of the stance button (Circle). goprone is a hold of it for this "
+            "long. Going GPC to CFG, a Circle press this long becomes goprone and a short one gocrouch.\n\n"
+            "Taps of one button closer together than Tap ms are shortened, counted as \"tight taps\"."
         )
 
     def text_rules(self):
@@ -1604,6 +2534,22 @@ class App:
             "  set_val(PS5_TRIANGLE, 100); wait(40); set_val(PS5_TRIANGLE, 0);\n"
             "  becomes  weapnext;wait 2;\n\n"
             "Stick and motion values have no CFG command and are skipped."
+        )
+
+    def text_features(self):
+        return (
+            "Combos: each set comes out as combo NAME { ... }, with commented combo_run(NAME); lines at the end "
+            "to paste into main. Turn off in Preferences for plain lines.\n\n"
+            "Tools > Button mapping: pick the Zen button for +nac, +vel and the other custom commands.\n\n"
+            "Tools > Timing settings: lag table (sv_padpackets to ms per wait), tap length per command or button, "
+            "and cl_yawspeed at full stick for spins.\n\n"
+            "Spins: cl_yawspeed N becomes a stick value of N / yaw max, so a ramp from 50 to 925 turns into a "
+            "smooth stick ramp while +left or +right is held. The reverse direction is a Preferences option.\n\n"
+            "Tools > Set picker: convert chosen sets or export every set into one .gpc file.\n\n"
+            "Tools > Round-trip check: converts to GPC and back and reports any command that moved more than one wait.\n\n"
+            "vstr: a set that calls another set is expanded in place. Loops are cut with a comment.\n\n"
+            "Tight taps: CFG lines where a tap was shortened are underlined in the input.\n\n"
+            "Xbox names: switch the output to XB1_ buttons in Preferences."
         )
 
     def text_about(self):
